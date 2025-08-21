@@ -1,217 +1,289 @@
-import os
-import cv2
-import sys
 import time
+import os
 import numpy as np
+import cv2
 from rknnlite.api import RKNNLite
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from label_zh import coco_zh
+
+OBJ_THRESH = 0.25  # 置信度阀值
+NMS_THRESH = 0.45  # NMS非极大值抑制阈值
+IMG_SIZE = 640
+
+CLASSES = ("person", "bicycle", "car", "motorbike ", "aeroplane ", "bus ", "train", "truck ", "boat", "traffic light",
+           "fire hydrant", "stop sign ", "parking meter", "bench", "bird", "cat", "dog ", "horse ", "sheep", "cow", "elephant",
+           "bear", "zebra ", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite",
+           "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork", "knife ",
+           "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza ", "donut", "cake", "chair", "sofa",
+           "pottedplant", "bed", "diningtable", "toilet ", "tvmonitor", "laptop	", "mouse	", "remote ", "keyboard ", "cell phone", "microwave ",
+           "oven ", "toaster", "sink", "refrigerator ", "book", "clock", "vase", "scissors ", "teddy bear ", "hair drier", "toothbrush ")
+
+def nms_boxes(boxes, scores):
+    """
+    非极大值抑制（NMS）：去除重叠度高的冗余检测框，保留置信度最高的框
+    Args:
+        boxes: 检测框坐标数组，形状为[N, 4]，格式为[x1, y1, x2, y2]
+               （x1,y1：左上角坐标；x2,y2：右下角坐标）
+        scores: 每个检测框的置信度数组，形状为[N,]
+    Returns:
+        keep: 保留的检测框索引数组，形状为[K,]（K为筛选后保留的框数量）
+    """
+    # 提取所有框的左上角x、y坐标
+    x = boxes[:, 0]
+    y = boxes[:, 1]
+    # 计算每个框的宽（x2 - x1）和高（y2 - y1）
+    w = boxes[:, 2] - boxes[:, 0]
+    h = boxes[:, 3] - boxes[:, 1]
+
+    # 计算每个框的面积（宽×高）
+    areas = w * h
+    # 对置信度进行降序排序，获取排序后的索引（从高到低）
+    order = scores.argsort()[::-1]
+
+    # 保存最终保留的框的索引
+    keep = []
+    # 循环处理所有框，直到没有剩余框需要处理
+    while order.size > 0:
+        # 取当前置信度最高的框的索引
+        i = order[0]
+        keep.append(i)  # 将该框加入保留列表
+
+        # 计算当前最高置信度框与其他所有框的重叠区域
+        # 重叠区域左上角x坐标：取两个框左上角x的最大值
+        xx1 = np.maximum(x[i], x[order[1:]])
+        # 重叠区域左上角y坐标：取两个框左上角y的最大值
+        yy1 = np.maximum(y[i], y[order[1:]])
+        # 重叠区域右下角x坐标：取两个框右下角x的最小值
+        xx2 = np.minimum(x[i] + w[i], x[order[1:]] + w[order[1:]])
+        # 重叠区域右下角y坐标：取两个框右下角y的最小值
+        yy2 = np.minimum(y[i] + h[i], y[order[1:]] + h[order[1:]])
+
+        # 计算重叠区域的宽和高（若为负则取0，代表无重叠）
+        w1 = np.maximum(0.0, xx2 - xx1 + 0.00001)  # +0.00001避免除以0
+        h1 = np.maximum(0.0, yy2 - yy1 + 0.00001)
+        # 计算重叠区域面积
+        inter = w1 * h1
+
+        # 计算交并比（IoU）：重叠面积 /（当前框面积 + 其他框面积 - 重叠面积）
+        ovr = inter / (areas[i] + areas[order[1:]] - inter)
+        # 保留交并比小于等于NMS阈值的框（重叠度低的框）
+        inds = np.where(ovr <= NMS_THRESH)[0]
+        # 更新排序索引，只保留符合条件的框（+1是因为排除了当前最高置信度框）
+        order = order[inds + 1]
+
+    # 将保留的索引转换为numpy数组并返回
+    keep = np.array(keep)
+    return keep
 
 
-def parse_rknn_output(outputs, scale, offset_x, offset_y, img_original_shape):
-    """修正坐标解码：添加sigmoid激活+调整计算顺序，解决坐标重复问题"""
-    print("输出张量形状:", outputs[0].shape)  # 应为 [1, 84, 8400]
-    predictions = np.squeeze(outputs[0])  # 去除batch维度，得到 (84, 8400)
-    print("去除batch后形状:", predictions.shape)
+def draw(image, boxes, scores, classes):
+    """
+    在图像上绘制检测结果：包括边界框和类别+置信度标签
+    Args:
+        image: 原始图像（OpenCV格式，BGR通道），将在该图像上绘制
+        boxes: 检测框坐标数组，形状为[K, 4]，格式为[x1, y1, x2, y2]
+        scores: 每个检测框的置信度数组，形状为[K,]
+        classes: 每个检测框的类别索引数组，形状为[K,]
+    """
+    # 遍历每个检测框、对应的置信度和类别
+    for box, score, cl in zip(boxes, scores, classes):
+        # 解析框坐标（top=x1, left=y1, right=x2, bottom=y2）
+        top, left, right, bottom = box
+        # # 打印检测信息（类别名称和置信度）
+        # print('class: {}, score: {}'.format(CLASSES[cl], score))
+        # # 打印框坐标信息
+        # print('box coordinate left,top,right,down: [{}, {}, {}, {}]'.format(top, left, right, bottom))
+        
+        # 将坐标转换为整数（OpenCV绘图函数要求整数坐标）
+        top = int(top)
+        left = int(left)
+        right = int(right)
+        bottom = int(bottom)
 
-    # 确保输出格式为 (84, 8400)（84=4坐标+80类别）
-    if predictions.shape == (8400, 84):
-        predictions = predictions.T
-
-    # 1. 提取原始输出（关键：YOLOv8输出的坐标是未激活的原始值，需sigmoid归一化）
-    xywh_raw = predictions[:4, :]  # 未激活的中心x、y + 宽、高
-    class_scores = predictions[4:, :]  # 80个类别的得分
-
-    # 对坐标进行sigmoid激活，归一化到 [0,1]（核心修正1）
-    def sigmoid(x):
-        return 1 / (1 + np.exp(-x))
-    xywh = sigmoid(xywh_raw)  # 此时xywh为[0,1]的归一化值
-
-    # 计算置信度和类别ID
-    conf_scores = class_scores.max(axis=0)
-    class_ids = class_scores.argmax(axis=0)
-
-    print("最大置信度:", np.max(conf_scores))
-    print("置信度大于0.5的数量:", np.sum(conf_scores > 0.5))
-
-    # 2. 过滤低置信度框（阈值0.25，可根据需求调整）
-    mask = conf_scores > 0.25
-    xywh = xywh[:, mask]
-    conf_scores = conf_scores[mask]
-    class_ids = class_ids[mask]
-    if len(conf_scores) == 0:
-        return []
-
-    # 3. 坐标解码：归一化xywh → 640x640图像的xyxy（左上角+右下角）
-    # 修正计算顺序：先乘图像尺寸，再计算x1/y1/x2/y2（核心修正2）
-    img_w, img_h = 640, 640  # 输入模型的图像尺寸
-    cx = xywh[0, :] * img_w  # 中心x坐标（像素值）
-    cy = xywh[1, :] * img_h  # 中心y坐标（像素值）
-    w = xywh[2, :] * img_w   # 宽度（像素值）
-    h = xywh[3, :] * img_h   # 高度（像素值）
-
-    # 转换为左上角(x1,y1)和右下角(x2,y2)
-    x1 = cx - w / 2
-    y1 = cy - h / 2
-    x2 = cx + w / 2
-    y2 = cy + h / 2
-
-    # 4. 坐标还原：从640x640 Letterbox → 原始图像尺寸
-    # 消除补黑区域影响，得到原始图像上的真实坐标
-    x1 = (x1 - offset_x) / scale
-    y1 = (y1 - offset_y) / scale
-    x2 = (x2 - offset_x) / scale
-    y2 = (y2 - offset_y) / scale
-
-    # 5. 坐标裁剪：确保不超出原始图像边界（避免负数或超出图像尺寸）
-    orig_h, orig_w = img_original_shape[:2]
-    x1 = np.clip(x1, 0, orig_w)
-    y1 = np.clip(y1, 0, orig_h)
-    x2 = np.clip(x2, 0, orig_w)
-    y2 = np.clip(y2, 0, orig_h)
-
-    # 6. 过滤无效框（避免x1>=x2或y1>=y2的异常框，核心修正3）
-    valid_mask = (x2 > x1) & (y2 > y1)
-    x1 = x1[valid_mask]
-    y1 = y1[valid_mask]
-    x2 = x2[valid_mask]
-    y2 = y2[valid_mask]
-    conf_scores = conf_scores[valid_mask]
-    class_ids = class_ids[valid_mask]
-    if len(conf_scores) == 0:
-        return []
-
-    # 7. 生成结构化标签（去重：同一目标可能被多次检测，保留置信度最高的）
-    labels = []
-    used_classes = set()  # 避免同一类别重复添加（可选，根据需求调整）
-    for i in range(len(conf_scores)):
-        label_name = coco_zh[int(class_ids[i])]
-        # 可选：同一类别只保留置信度最高的1个（如“公交车”只保留1个最优结果）
-        if label_name in used_classes:
-            # 找到已添加的同类别标签，保留置信度更高的
-            for existing in labels:
-                if existing["label"] == label_name:
-                    if conf_scores[i] > existing["confidence"]:
-                        existing.update({
-                            "confidence": float(conf_scores[i]),
-                            "bbox": [float(x1[i]), float(y1[i]), float(x2[i]), float(y2[i])],
-                            "description": f"检测到{label_name}"
-                        })
-                    break
-            continue
-        # 添加新标签
-        used_classes.add(label_name)
-        labels.append({
-            "label": label_name,
-            "category": "物体",
-            "confidence": float(conf_scores[i]),
-            "bbox": [float(x1[i]), float(y1[i]), float(x2[i]), float(y2[i])],
-            "description": f"检测到{label_name}"
-        })
-
-    return labels
+        # 绘制边界框：参数依次为图像、左上角坐标、右下角坐标、颜色（BGR）、线宽
+        cv2.rectangle(image, (top, left), (right, bottom), (255, 0, 0), 2)
+        # 绘制类别+置信度标签：参数依次为图像、文本内容、文本位置、字体、字体大小、颜色、线宽
+        cv2.putText(image, '{0} {1:.2f}'.format(CLASSES[cl], score),
+                    (top, left - 6),  # 文本位置：框上方6像素处
+                    cv2.FONT_HERSHEY_SIMPLEX,  # 字体（仅支持英文）
+                    0.6, (0, 0, 255), 2)  # 字体大小0.6，红色（BGR），线宽2
 
 
-def preprocess_image(image_path, input_size=(640, 640)):
-    """修正预处理：输出NHWC格式（匹配模型需求），保留Letterbox缩放"""
-    # 读取原始图像（BGR格式）
-    img_original = cv2.imread(image_path)
-    if img_original is None:
-        raise ValueError(f"Failed to read image: {image_path}")
-    orig_h, orig_w = img_original.shape[:2]
+def boxes_computer(image, xywh, conf_scores):
+    """
+    计算检测框在原始图像上的坐标（将模型输出的归一化坐标转换为实际像素坐标）
+    Args:
+        image: 原始图像（用于获取图像宽高）
+    Returns:
+        boxes: 转换后的检测框坐标数组，形状为[K, 4]，格式为[x1, y1, x2, y2]
+        classes: 筛选后的类别索引数组，形状为[K,]
+        scores: 筛选后的置信度数组，形状为[K,]
+    """
+    # 获取原始图像的高和宽（用于坐标转换）
+    img_h_orginal, img_w_orginal = image.shape[:2]
+    # 模型输入图像的尺寸（固定为IMG_SIZE×IMG_SIZE）
+    img_w_infer, img_h_infer = IMG_SIZE, IMG_SIZE
 
-    # 1. Letterbox等比例缩放（核心：避免图像拉伸）
-    scale = min(input_size[0]/orig_w, input_size[1]/orig_h)
-    new_w, new_h = int(orig_w * scale), int(orig_h * scale)
-    img_resized = cv2.resize(img_original, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    # -------------------------- 坐标转换核心逻辑 --------------------------
+    # 1. 将模型输出的原始xywh（基于640×640输入图像）转换到原始图像尺寸
+    # cx, cy：目标中心坐标；w, h：目标宽高
+    # 转换公式：原始图像坐标 =（模型输出坐标 / 模型输入尺寸）× 原始图像尺寸
+    cx = (xywh[:, 0] / img_w_infer) * img_w_orginal  # 中心x坐标转换
+    cy = (xywh[:, 1] / img_h_infer) * img_h_orginal  # 中心y坐标转换
+    w = (xywh[:, 2] / img_w_infer) * img_w_orginal   # 宽度转换
+    h = (xywh[:, 3] / img_h_infer) * img_h_orginal   # 高度转换
 
-    # 补黑居中（640x640画布）
-    img_letterbox = np.zeros((input_size[0], input_size[1], 3), dtype=np.uint8)
-    offset_x = (input_size[0] - new_w) // 2
-    offset_y = (input_size[1] - new_h) // 2
-    img_letterbox[offset_y:offset_y+new_h, offset_x:offset_x+new_w, :] = img_resized
+    # 2. 将中心坐标+宽高（xywh）转换为左上角+右下角（x1y1x2y2）
+    x1 = cx - w/2  # 左上角x = 中心x - 宽/2
+    y1 = cy - h/2  # 左上角y = 中心y - 高/2
+    x2 = cx + w/2  # 右下角x = 中心x + 宽/2
+    y2 = cy + h/2  # 右下角y = 中心y + 高/2
+    
+    # 3. 堆叠坐标为[N, 4]的检测框数组
+    boxes = np.stack([x1, y1, x2, y2], axis=1)  # 形状: (N, 4)
 
-    # 2. BGR → RGB（YOLOv8训练用RGB格式）
-    img_rgb = cv2.cvtColor(img_letterbox, cv2.COLOR_BGR2RGB)
+    # 4. 应用非极大值抑制（NMS）去除重叠框
+    keep = nms_boxes(boxes, conf_scores)
+    # 5. 根据NMS结果筛选框、类别和置信度
+    boxes = boxes[keep]       # 筛选后的检测框
 
-    # 3. 归一化：[0,255] → [0,1]（无均值减法，匹配YOLOv8训练逻辑）
-    img_norm = img_rgb / 255.0
-
-    # 4. 格式转换：保持NHWC（通道最后，与模型需求一致），仅加batch维度
-    # 输出形状：(1, 640, 640, 3) → 符合RKNN的NHWC输入要求
-    img_input = np.expand_dims(img_norm, axis=0).astype(np.float32)
-
-
-    return img_input, scale, offset_x, offset_y, img_original.shape
+    return keep, boxes
+  
 
 def simulate_image_recognition(image_path, output_dir):
-    model_dir = os.path.dirname(os.path.abspath(__file__))
-    rknn_model_path = os.path.join(model_dir, 'yolov8n_rk3576.rknn')
-    total_start = time.time()
 
-    # 1. 加载RKNN模型
-    load_start = time.time()
-    rknn = RKNNLite()
-    ret = rknn.load_rknn(rknn_model_path)
+    # -------------------------- 1. 路径初始化（获取文件绝对路径） --------------------------
+    # 获取当前脚本所在目录的绝对路径（避免相对路径报错）
+    pwd_dir = os.path.dirname(os.path.abspath(__file__))
+    # 拼接路径
+    rknn_model = os.path.join(pwd_dir, 'yolov8n_rk3576.rknn')  # 模型路径
+
+    # -------------------------- 2. 计时初始化（统计各环节耗时） --------------------------
+    start_time = time.time()  # 总计时起点
+
+    # -------------------------- 3. 创建RKNN对象（初始化模型载体） --------------------------
+    rknn_lite = RKNNLite()  # 创建RKNN Lite轻量版对象（适配嵌入式设备）
+    create_time = time.time()  # 记录对象创建完成时间
+    # 打印“对象创建”耗时（毫秒级，保留2位小数）
+    print(f"创建耗时: {(create_time - start_time)*1000:.2f} ms")
+
+    # -------------------------- 4. 加载RKNN模型（读取模型权重与结构） --------------------------
+    print(f"当前加载的模型路径: {rknn_model}")  # 打印模型路径（调试用，确认路径正确）
+    # 加载RKNN模型，返回状态码（0表示成功，非0表示失败）
+    ret = rknn_lite.load_rknn(rknn_model)
     if ret != 0:
-        raise ValueError("Failed to load RKNN model")
-    
-    # 初始化运行时（RK3576自动使用NPU）
-    ret = rknn.init_runtime(core_mask=RKNNLite.NPU_CORE_AUTO)
+        print('Load RKNN model failed（模型加载失败）')
+        exit(ret) 
+
+    load_time = time.time()  # 记录模型加载完成时间
+    print(f"加载耗时: {(load_time - create_time)*1000:.2f} ms")
+
+    # -------------------------- 5. 初始化NPU运行时（激活硬件计算资源） --------------------------
+    # 初始化RKNN运行时环境，指定使用NPU核心0
+    ret = rknn_lite.init_runtime(core_mask=RKNNLite.NPU_CORE_0)
+    run_time = time.time()  # 记录运行时初始化完成时间
+    # 打印“运行时初始化”耗时（此环节耗时较长，与硬件资源分配相关）
+    print(f"初始化耗时: {(run_time - load_time)*1000:.2f} ms")
+
+    # 检查运行时初始化是否成功，失败则退出
     if ret != 0:
-        raise ValueError("Init RKNN runtime failed!")
-    load_end = time.time()
-    print(f"模型加载耗时: {(load_end - load_start)*1000:.2f} ms")
+        print('Init runtime environment failed!（运行时环境初始化失败）')
+        exit(ret)
 
-    # 2. 图像预处理（输出NHWC格式）
-    preprocess_start = time.time()
-    img_input, scale, offset_x, offset_y, orig_shape = preprocess_image(image_path)
-    preprocess_end = time.time()
-    print(f"图像预处理耗时: {(preprocess_end - preprocess_start)*1000:.2f} ms")
-    print(f"输入数据形状: {img_input.shape}")  # 应输出 (1, 640, 640, 3)
+    # -------------------------- 6. 图像预处理（适配模型输入要求） --------------------------
+    # 6.1 读取原始图像（OpenCV默认BGR通道）
+    img_original = cv2.imread(image_path)  # 读取原始图像（用于后续原始尺寸坐标转换）
+    # 6.2 BGR转RGB（YOLOv8训练/推理使用RGB通道，需与模型输入格式对齐）
+    img_original = cv2.cvtColor(img_original, cv2.COLOR_BGR2RGB)  # BGR→RGB通道转换
 
-    # 3. 模型推理（指定data_format为NHWC，与输入格式完全匹配）
-    inference_start = time.time()
-    outputs = rknn.inference(inputs=[img_input], data_format='nhwc')  # 关键：NHWC格式
-    print("推理输出形状:", [o.shape for o in outputs])
-    print("推理输出最大值:", [np.max(o) for o in outputs])
-    print("推理输出最小值:", [np.min(o) for o in outputs])
-    inference_end = time.time()
-    print(f"推理耗时: {(inference_end - inference_start)*1000:.2f} ms")
+    # 6.3 准备“绘图用图像”（3维uint8格式，不添加Batch维度，用于最终结果绘制）
+    # 缩放原始图像至模型输入尺寸（640x640），保持uint8类型（OpenCV绘图要求）
+    img_draw = cv2.resize(img_original, (IMG_SIZE, IMG_SIZE))  # 输出形状：(640, 640, 3)
 
-    # 4. 后处理
-    postprocess_start = time.time()
-    labels = parse_rknn_output(outputs, scale, offset_x, offset_y, orig_shape)
-    postprocess_end = time.time()
-    print(f"后处理耗时: {(postprocess_end - postprocess_start)*1000:.2f} ms")
+    # 6.4 准备“推理用图像”（4维float32格式，满足模型输入要求）
+    img_infer = img_draw.copy()  # 基于绘图图像复制（避免修改原始绘图数据）
+    # 添加Batch维度（模型要求输入格式为[Batch, H, W, C]，单图推理Batch=1）
+    img_infer = np.expand_dims(img_infer, axis=0).astype(np.float32)  # 输出形状：(1, 640, 640, 3)
+    # 归一化：将像素值从[0,255]转为[0,1]（YOLOv8训练时的预处理逻辑，推理必须对齐）
+    img_infer = img_infer / 255.0  # 关键步骤：不归一化会导致推理结果异常
 
-    # 绘制标注框到原始图像上
-    img_original = cv2.imread(image_path)
-    for label in labels:
-        bbox = label["bbox"]
-        x1, y1, x2, y2 = map(int, bbox)
-        confidence = label["confidence"]
-        label_name = label["label"]
-        
-        # 绘制边界框
-        cv2.rectangle(img_original, (x1, y1), (x2, y2), (0, 255, 0), 2)
-        
-        # 添加标签文本
-        label_text = f"{label_name}: {confidence:.2f}"
-        cv2.putText(img_original, label_text, (x1, y1 - 10), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
-    
-    # 保存带标注的图像
+    image_time = time.time()  # 记录图像预处理完成时间
+    print(f"图形处理耗时: {(image_time - run_time)*1000:.2f} ms")
+
+    # -------------------------- 7. 模型推理（NPU执行目标检测计算） --------------------------
+    # 执行推理：inputs参数需为列表格式（即使单图也需用[]包裹，符合RKNN API要求）
+    outputs = rknn_lite.inference(inputs=[img_infer])
+    inference_time = time.time()  # 记录推理完成时间
+    print(f"推理耗时: {(inference_time - image_time)*1000:.2f} ms")
+
+    # -------------------------- 8. 推理输出后处理（解析坐标与筛选有效框） --------------------------
+    # 8.1 提取模型输出张量（YOLOv8仅1个输出张量，形状为[1, 84, 8400]）
+    output = outputs[0]  # 取出列表中唯一的输出张量
+
+    # 8.2 简化输出格式（去除无用维度+转置，便于后续处理）
+    # np.squeeze：删除Batch维度（从[1,84,8400]→[84,8400]）
+    # .T：转置为[8400, 84]（每行对应1个锚框，每列对应1个预测参数）
+    predictions = np.squeeze(output).T  # 最终形状: (8400, 84)（8400个锚框，每个84个参数）
+
+    # 8.3 拆分预测参数（坐标+类别得分）
+    xywh = predictions[:, :4]  # 前4列：每个锚框的原始坐标（x中心, y中心, 宽, 高）→ 未激活
+    class_scores = predictions[:, 4:]  # 后80列：每个锚框在80个类别上的得分（COCO数据集）
+
+    # 8.4 计算置信度与类别ID
+    conf_scores = class_scores.max(axis=1)  # 每个锚框的“最大类别得分”→ 即该框的置信度
+    class_ids = class_scores.argmax(axis=1)  # 每个锚框“得分最高的类别索引”→ 即目标类别
+
+    # 8.5 过滤低置信度框（去除置信度<阈值的无效框，减少后续计算量）
+    mask = conf_scores > OBJ_THRESH  # 生成布尔掩码：True表示置信度达标（>0.25）
+    # 根据掩码筛选有效数据
+    xywh = xywh[mask]          # 筛选后的坐标
+    conf_scores = conf_scores[mask]  # 筛选后的置信度
+    class_ids = class_ids[mask]      # 筛选后的类别ID
+
+    # 8.6 检查是否有有效框，无则标记为None；有则计算原始图/缩放图的检测框
+    if len(conf_scores) == 0:
+        print("未检测到目标（所有框的置信度均低于阈值）")
+        boxes_ori, classes_ori, scores_ori = None, None, None
+    else:
+        # 调用boxes_computer函数：将锚框坐标转换为图像像素坐标（适配原始图和缩放图）
+        keep_ori, boxes_ori = boxes_computer(img_original, xywh, conf_scores)  # 原始尺寸图像的检测框
+        classes_ori = class_ids[keep_ori] # 筛选后的类别索引
+        scores_ori = conf_scores[keep_ori]# 筛选后的置信度
+
+    # -------------------------- 9. 结果绘制与保存（可视化检测结果） --------------------------
+    # 9.1 通道转换：将RGB格式转为BGR（OpenCV保存/显示图像默认BGR通道，不转换会导致颜色异常）
+    img_ori = cv2.cvtColor(img_original, cv2.COLOR_RGB2BGR)  # 原始图：RGB→BGR
+
+
+    # 9.2 绘制检测结果（仅当有有效框时绘制）
+    if boxes_ori is not None:
+        # 在原始尺寸图像上绘制框+标签
+        draw(img_ori, boxes_ori, scores_ori, classes_ori) 
+
+    #     # 保存带标注的图像
     # 创建输出目录（如果不存在）
     os.makedirs(output_dir, exist_ok=True)
     # 生成输出路径
     image_name = os.path.basename(image_path)
     output_path = os.path.join(output_dir, f"{os.path.splitext(image_name)[0]}{os.path.splitext(image_name)[1]}")
-    cv2.imwrite(output_path, img_original)
+    cv2.imwrite(output_path, img_ori)
 
-    # 释放资源
-    rknn.release()
-    total_end = time.time()
-    print(f"总耗时: {(total_end - total_start)*1000:.2f} ms")
+    # -------------------------- 10. 计时与资源释放（统计总耗时+释放NPU资源） --------------------------
+    top_time = time.time()  # 记录后处理（绘制+保存）完成时间
+    print(f"后处理耗时: {(top_time - inference_time)*1000:.2f} ms")
+    print(f"总耗时: {(top_time - create_time)*1000:.2f} ms")
+
+    labels = []
+    for box, score, cl in zip(boxes_ori, scores_ori, classes_ori):
+        top, left, right, bottom = box
+
+        labels.append({
+            "label": f"{CLASSES[cl]}",
+            "category": "物体",
+            "confidence": float(score),
+            "bbox": [float(top), float(left), float(right), float(bottom)],
+            "description": f"检测到{CLASSES[cl]}"
+        })
+    # print(labels)
+    # 释放RKNN资源（关闭NPU连接，避免占用硬件资源）
+    rknn_lite.release()
 
     return labels
